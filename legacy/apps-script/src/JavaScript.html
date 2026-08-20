@@ -1,0 +1,656 @@
+<script>
+/* Sidebar controller. Talks to Code.js through google.script.run. */
+
+var STATE = null;
+
+// ---- plumbing --------------------------------------------------------------
+
+function call(name) {
+  var args = Array.prototype.slice.call(arguments, 1);
+  return new Promise(function (resolve, reject) {
+    var runner = google.script.run
+      .withSuccessHandler(resolve)
+      .withFailureHandler(function (err) { reject(err); });
+    runner[name].apply(runner, args);
+  });
+}
+
+function $(id) { return document.getElementById(id); }
+
+function el(tag, attrs, children) {
+  var node = document.createElement(tag);
+  Object.keys(attrs || {}).forEach(function (key) {
+    if (key === 'class') node.className = attrs[key];
+    else if (key === 'text') node.textContent = attrs[key];
+    else if (key === 'html') node.innerHTML = attrs[key];
+    else if (key.indexOf('on') === 0) node.addEventListener(key.slice(2), attrs[key]);
+    else node.setAttribute(key, attrs[key]);
+  });
+  (children || []).forEach(function (child) {
+    if (child) node.appendChild(child);
+  });
+  return node;
+}
+
+function show(id) { $(id).classList.remove('hidden'); }
+function hide(id) { $(id).classList.add('hidden'); }
+
+function alertBox(kind, message) {
+  var slot = $('alert-slot');
+  slot.innerHTML = '';
+  if (!message) return;
+  slot.appendChild(el('div', { class: 'section' }, [
+    el('div', { class: 'banner ' + kind, text: message })
+  ]));
+  if (kind === 'ok') setTimeout(function () { slot.innerHTML = ''; }, 6000);
+}
+
+function errorText(err) {
+  if (!err) return 'Something went wrong.';
+  return err.message || String(err);
+}
+
+function relative(ts) {
+  if (!ts) return 'never';
+  var diff = Date.now() - Number(ts);
+  if (diff < 60000) return 'just now';
+  if (diff < 3600000) return Math.round(diff / 60000) + ' min ago';
+  if (diff < 86400000) return Math.round(diff / 3600000) + ' h ago';
+  return new Date(Number(ts)).toLocaleDateString();
+}
+
+var DIRECTION_LABEL = {
+  two_way: 'Two-way',
+  pull: 'ClickUp → Sheet',
+  push: 'Sheet → ClickUp'
+};
+
+// ---- boot ------------------------------------------------------------------
+
+function refresh() {
+  show('screen-loading');
+  return call('getSidebarState').then(function (state) {
+    STATE = state;
+    render();
+    return call('getHealth').then(renderHealth).catch(function () {});
+  }).catch(function (err) {
+    hide('screen-loading');
+    alertBox('err', errorText(err));
+  });
+}
+
+function render() {
+  hide('screen-loading');
+  hide('screen-connect');
+  hide('screen-team');
+  hide('screen-main');
+
+  if (!STATE.connected) { show('screen-connect'); return; }
+  if (!STATE.team) { renderTeams(); show('screen-team'); return; }
+
+  $('version').textContent = STATE.version;
+  $('vendor').textContent = STATE.vendor;
+  $('account').textContent = STATE.account ? (STATE.account.email || STATE.account.username) : '—';
+
+  renderSyncs();
+  renderOtherFiles();
+  renderTimeExportStatus();
+  show('screen-main');
+}
+
+function renderTeams() {
+  var host = $('team-list');
+  host.innerHTML = '';
+  (STATE.teams || []).forEach(function (team) {
+    host.appendChild(el('div', {
+      class: 'picker-item',
+      onclick: function () {
+        call('selectTeam', team.id, team.name).then(refresh);
+      }
+    }, [el('div', { text: team.name })]));
+  });
+}
+
+// ---- sync list -------------------------------------------------------------
+
+function renderSyncs() {
+  var host = $('sync-list');
+  host.innerHTML = '';
+
+  if (!STATE.syncs.length) {
+    host.appendChild(el('div', {
+      class: 'small muted',
+      text: 'No syncs yet. Add a list sync to pull a ClickUp list into a tab of this file.'
+    }));
+    return;
+  }
+
+  STATE.syncs.forEach(function (sync) {
+    var statusChip = sync.lastSyncStatus === 'error'
+      ? el('span', { class: 'chip err', text: 'Error' })
+      : sync.lastSyncStatus === 'partial'
+        ? el('span', { class: 'chip warn', text: 'Partial' })
+        : el('span', { class: 'chip ok', text: 'OK' });
+
+    var card = el('div', { class: 'card' }, [
+      el('div', { class: 'row-between' }, [
+        el('div', { class: 'grow truncate', title: sync.sourceName }, [
+          el('h3', { class: 'truncate', text: sync.sourceName || '(untitled)' })
+        ]),
+        sync.lastSyncAt ? statusChip : el('span', { class: 'chip', text: 'New' })
+      ]),
+      el('div', { class: 'small muted truncate' , text:
+        (sync.kind === 'view' ? 'View' : 'List') + ' → ' + sync.sheetName }),
+      el('div', { class: 'row small muted' }, [
+        el('span', { class: 'chip', text: DIRECTION_LABEL[sync.direction] || sync.direction }),
+        el('span', { class: 'chip', text: sync.scheduleLabel }),
+        sync.liveSync ? el('span', { class: 'chip ok', text: 'Live' }) : null
+      ]),
+      el('div', { class: 'small muted', text:
+        'Last sync ' + relative(sync.lastSyncAt) +
+        (sync.lastSyncMessage ? ' · ' + sync.lastSyncMessage : '') }),
+      sync.lastError ? el('div', { class: 'small', style: 'color:#d93025', text: sync.lastError }) : null,
+      el('div', { class: 'btn-row', style: 'margin-top:8px' }, [
+        el('button', { class: 'primary', text: 'Sync now', onclick: function (e) { syncNow(sync, e.target); } }),
+        el('button', { text: 'Open', onclick: function () { call('activateSheet', sync.sheetName); } }),
+        el('button', { text: '⚙', title: 'Settings', onclick: function () { openSyncSettings(sync); } })
+      ])
+    ]);
+
+    host.appendChild(card);
+  });
+}
+
+function syncNow(sync, button) {
+  var original = button.textContent;
+  button.disabled = true;
+  button.textContent = 'Syncing…';
+  call('runSyncNow', sync.id).then(function (result) {
+    alertBox('ok', sync.sourceName + ': ' + result.summary);
+    return refresh();
+  }).catch(function (err) {
+    alertBox('err', errorText(err));
+  }).then(function () {
+    button.disabled = false;
+    button.textContent = original;
+  });
+}
+
+function renderOtherFiles() {
+  var host = $('other-files');
+  host.innerHTML = '';
+  var entries = STATE.otherFiles || [];
+
+  if (!entries.length) { hide('other-files-section'); return; }
+  show('other-files-section');
+
+  entries.forEach(function (entry) {
+    host.appendChild(el('div', { class: 'card' }, [
+      el('div', { class: 'row-between' }, [
+        el('div', { class: 'grow truncate', text: entry.spreadsheetName }),
+        el('a', { href: entry.url, target: '_blank', text: '↗', title: 'Open file' })
+      ]),
+      el('div', { class: 'small muted truncate', text:
+        (entry.kind === 'view' ? 'View' : 'List') + ' → ' + entry.sheetName +
+        ' | ' + (entry.schedule === 'manual' ? 'Manual' : entry.schedule) })
+    ]));
+  });
+}
+
+function renderTimeExportStatus() {
+  var settings = STATE.timeExport || {};
+  var parts = [];
+  parts.push(settings.schedule === 'off' ? 'Manual only' : settings.schedule);
+  if (settings.lastRunAt) parts.push('last run ' + relative(settings.lastRunAt));
+  if (settings.lastRunMessage) parts.push(settings.lastRunMessage);
+  $('time-export-status').textContent = parts.join(' · ');
+}
+
+function renderHealth(health) {
+  function chip(slot, info) {
+    var host = $(slot);
+    host.innerHTML = '';
+    if (!info.wanted) host.appendChild(el('span', { class: 'chip', text: 'Off' }));
+    else if (info.ok) host.appendChild(el('span', { class: 'chip ok', text: '✓ Active' }));
+    else host.appendChild(el('span', { class: 'chip err', text: '✗ Action needed' }));
+  }
+
+  chip('health-scheduled', health.scheduled);
+  chip('health-twoway', health.twoWay);
+  chip('health-live', health.live);
+
+  var broken = !health.scheduled.ok || !health.twoWay.ok || !health.live.ok || !health.timeExport.ok;
+  $('btn-repair').classList.toggle('hidden', !broken);
+
+  if (health.live.wanted && !health.live.deploymentUrl) {
+    $('live-hint').textContent =
+      'Live sync needs a web app deployment: Extensions → Apps Script → Deploy → New deployment → Web app.';
+    show('live-hint');
+  } else {
+    hide('live-hint');
+  }
+}
+
+// ---- overlay panel ---------------------------------------------------------
+
+function openPanel(title, bodyNodes, footNodes) {
+  $('panel-title').textContent = title;
+  var body = $('panel-body');
+  body.innerHTML = '';
+  bodyNodes.forEach(function (node) { if (node) body.appendChild(node); });
+
+  var foot = $('panel-foot');
+  foot.innerHTML = '';
+  (footNodes || []).forEach(function (node) { if (node) foot.appendChild(node); });
+
+  $('overlay').classList.add('open');
+}
+
+function closePanel() { $('overlay').classList.remove('open'); }
+
+// ---- new sync --------------------------------------------------------------
+
+function startNewSync(kind) {
+  openPanel(kind === 'view' ? 'New view sync' : 'New list sync', [
+    el('div', { class: 'row' }, [el('span', { class: 'spinner' }), el('span', { class: 'muted', text: ' Loading spaces…' })])
+  ], []);
+
+  call('browseSpaces').then(function (spaces) {
+    var body = [];
+    body.push(el('p', { class: 'small muted', text: 'Pick a space, then a ' + (kind === 'view' ? 'view' : 'list') + '.' }));
+    spaces.forEach(function (space) {
+      body.push(el('div', {
+        class: 'picker-item',
+        onclick: function () { pickInSpace(kind, space); }
+      }, [el('div', { text: space.name })]));
+    });
+    if (!spaces.length) body.push(el('div', { class: 'banner info', text: 'No spaces found in this workspace.' }));
+    openPanel(kind === 'view' ? 'New view sync' : 'New list sync', body, []);
+  }).catch(function (err) {
+    openPanel('New sync', [el('div', { class: 'banner err', text: errorText(err) })], []);
+  });
+}
+
+function pickInSpace(kind, space) {
+  openPanel(space.name, [
+    el('div', { class: 'row' }, [el('span', { class: 'spinner' }), el('span', { class: 'muted', text: ' Loading…' })])
+  ], []);
+
+  if (kind === 'view') {
+    call('browseSpaceViews', space.id).then(function (views) {
+      var body = [el('p', { class: 'picker-group', text: 'Views in ' + space.name })];
+      views.forEach(function (view) {
+        body.push(el('div', {
+          class: 'picker-item',
+          onclick: function () { configureNewSync({ kind: 'view', sourceId: view.id, sourceName: view.name, spaceId: space.id }); }
+        }, [
+          el('div', { text: view.name }),
+          el('div', { class: 'small muted', text: view.type || '' })
+        ]));
+      });
+      if (!views.length) body.push(el('div', { class: 'banner info', text: 'No views in this space.' }));
+      openPanel(space.name, body, []);
+    }).catch(function (err) {
+      openPanel(space.name, [el('div', { class: 'banner err', text: errorText(err) })], []);
+    });
+    return;
+  }
+
+  call('browseSpace', space.id).then(function (data) {
+    var body = [];
+
+    if (data.lists.length) {
+      body.push(el('p', { class: 'picker-group', text: 'Lists' }));
+      data.lists.forEach(function (list) { body.push(listItem(list, space)); });
+    }
+    data.folders.forEach(function (folder) {
+      body.push(el('p', { class: 'picker-group', text: folder.name }));
+      if (!folder.lists.length) {
+        body.push(el('div', { class: 'small muted', text: 'No lists' }));
+      }
+      folder.lists.forEach(function (list) { body.push(listItem(list, space)); });
+    });
+
+    if (!data.lists.length && !data.folders.length) {
+      body.push(el('div', { class: 'banner info', text: 'No lists in this space.' }));
+    }
+    openPanel(space.name, body, []);
+  }).catch(function (err) {
+    openPanel(space.name, [el('div', { class: 'banner err', text: errorText(err) })], []);
+  });
+}
+
+function listItem(list, space) {
+  return el('div', {
+    class: 'picker-item',
+    onclick: function () {
+      configureNewSync({ kind: 'list', sourceId: list.id, sourceName: list.name, spaceId: space.id });
+    }
+  }, [
+    el('div', { text: list.name }),
+    el('div', { class: 'small muted', text: (list.taskCount || 0) + ' tasks' })
+  ]);
+}
+
+function configureNewSync(source) {
+  var sheetInput = el('input', { type: 'text', value: source.sourceName });
+  var directionSelect = selectField(['two_way', 'pull', 'push'], 'two_way', function (v) { return DIRECTION_LABEL[v]; });
+  var scheduleSelect = selectField(Object.keys(STATE.schedules), 'manual', function (v) { return STATE.schedules[v].label; });
+  var includeClosed = checkbox('Include closed tasks', true);
+  var includeSubtasks = checkbox('Include subtasks', false);
+  var targetList = null;
+
+  var body = [
+    el('label', { class: 'field' }, [el('span', { text: 'Sheet tab name' }), sheetInput]),
+    el('label', { class: 'field' }, [el('span', { text: 'Direction' }), directionSelect]),
+    el('label', { class: 'field' }, [el('span', { text: 'Schedule' }), scheduleSelect]),
+    includeClosed.node,
+    includeSubtasks.node
+  ];
+
+  if (source.kind === 'view') {
+    targetList = el('input', { type: 'text', placeholder: 'ClickUp list id for new tasks (optional)' });
+    body.push(el('label', { class: 'field' }, [
+      el('span', { text: 'List id used when a new row becomes a task' }),
+      targetList
+    ]));
+  }
+
+  var createButton = el('button', {
+    class: 'primary block',
+    text: 'Create sync',
+    onclick: function () {
+      createButton.disabled = true;
+      createButton.textContent = 'Creating…';
+      call('createSync', {
+        kind: source.kind,
+        sourceId: source.sourceId,
+        sourceName: source.sourceName,
+        spaceId: source.spaceId,
+        listId: targetList ? targetList.value.trim() : (source.kind === 'list' ? source.sourceId : ''),
+        sheetName: sheetInput.value.trim() || source.sourceName,
+        direction: directionSelect.value,
+        schedule: scheduleSelect.value,
+        includeClosed: includeClosed.input.checked,
+        includeSubtasks: includeSubtasks.input.checked
+      }).then(function (res) {
+        closePanel();
+        alertBox('ok', 'Synced: ' + res.result.summary);
+        return refresh();
+      }).catch(function (err) {
+        createButton.disabled = false;
+        createButton.textContent = 'Create sync';
+        alertBox('err', errorText(err));
+        closePanel();
+      });
+    }
+  });
+
+  openPanel(source.sourceName, body, [createButton]);
+}
+
+function selectField(values, current, labelFn) {
+  var node = el('select', {});
+  values.forEach(function (value) {
+    var option = el('option', { value: value, text: labelFn ? labelFn(value) : value });
+    if (value === current) option.selected = true;
+    node.appendChild(option);
+  });
+  return node;
+}
+
+function checkbox(label, checked) {
+  var input = el('input', { type: 'checkbox' });
+  input.checked = !!checked;
+  var node = el('label', { class: 'check' }, [input, el('span', { text: label })]);
+  return { node: node, input: input };
+}
+
+// ---- sync settings ---------------------------------------------------------
+
+function openSyncSettings(sync) {
+  var directionSelect = selectField(['two_way', 'pull', 'push'], sync.direction, function (v) { return DIRECTION_LABEL[v]; });
+  var scheduleSelect = selectField(Object.keys(STATE.schedules), sync.schedule, function (v) { return STATE.schedules[v].label; });
+  var policySelect = selectField(['clickup', 'sheet', 'newest'], sync.conflictPolicy, function (v) {
+    return { clickup: 'ClickUp wins', sheet: 'Sheet wins', newest: 'Most recent wins' }[v];
+  });
+
+  var includeClosed = checkbox('Include closed tasks', sync.includeClosed);
+  var includeSubtasks = checkbox('Include subtasks', sync.includeSubtasks);
+  var createFromRows = checkbox('Turn new rows into ClickUp tasks', sync.createTasksFromNewRows);
+  var removeDeleted = checkbox('Remove rows for tasks deleted in ClickUp', sync.removeDeletedRows);
+
+  var liveToggle = checkbox('Live sync (ClickUp webhook)', sync.liveSync);
+  liveToggle.input.addEventListener('change', function () {
+    liveToggle.input.disabled = true;
+    call('setLiveSync', sync.id, liveToggle.input.checked).then(function () {
+      liveToggle.input.disabled = false;
+      alertBox('ok', 'Live sync ' + (liveToggle.input.checked ? 'enabled' : 'disabled') + '.');
+      refresh();
+    }).catch(function (err) {
+      liveToggle.input.checked = !liveToggle.input.checked;
+      liveToggle.input.disabled = false;
+      alertBox('err', errorText(err));
+    });
+  });
+
+  var body = [
+    el('div', { class: 'small muted', text: sync.sourceName + ' → ' + sync.sheetName }),
+    el('label', { class: 'field', style: 'margin-top:12px' }, [el('span', { text: 'Direction' }), directionSelect]),
+    el('label', { class: 'field' }, [el('span', { text: 'Schedule' }), scheduleSelect]),
+    el('label', { class: 'field' }, [el('span', { text: 'When both sides changed' }), policySelect]),
+    includeClosed.node,
+    includeSubtasks.node,
+    createFromRows.node,
+    removeDeleted.node,
+    el('hr', { style: 'border:none;border-top:1px solid #e4e6ea;margin:12px 0' }),
+    liveToggle.node,
+    el('button', { class: 'block', text: 'Choose columns', style: 'margin-top:8px', onclick: function () { openColumnPicker(sync); } }),
+    el('button', {
+      class: 'block danger', text: 'Delete this sync', style: 'margin-top:8px',
+      onclick: function () {
+        if (!confirm('Delete this sync? The sheet tab stays, but it stops updating.')) return;
+        call('deleteSync', sync.id, false).then(function () {
+          closePanel();
+          return refresh();
+        }).catch(function (err) { alertBox('err', errorText(err)); });
+      }
+    })
+  ];
+
+  var saveButton = el('button', {
+    class: 'primary block', text: 'Save',
+    onclick: function () {
+      saveButton.disabled = true;
+      call('updateSyncSettings', sync.id, {
+        direction: directionSelect.value,
+        schedule: scheduleSelect.value,
+        conflictPolicy: policySelect.value,
+        includeClosed: includeClosed.input.checked,
+        includeSubtasks: includeSubtasks.input.checked,
+        createTasksFromNewRows: createFromRows.input.checked,
+        removeDeletedRows: removeDeleted.input.checked
+      }).then(function () {
+        closePanel();
+        alertBox('ok', 'Settings saved.');
+        return refresh();
+      }).catch(function (err) {
+        saveButton.disabled = false;
+        alertBox('err', errorText(err));
+      });
+    }
+  });
+
+  openPanel('Sync settings', body, [saveButton]);
+}
+
+function openColumnPicker(sync) {
+  openPanel('Columns', [
+    el('div', { class: 'row' }, [el('span', { class: 'spinner' }), el('span', { class: 'muted', text: ' Loading fields…' })])
+  ], []);
+
+  call('getSyncColumns', sync.id).then(function (data) {
+    var builtInBoxes = [];
+    var customBoxes = [];
+    var body = [el('p', { class: 'picker-group', text: 'Task fields' })];
+
+    data.builtIns.forEach(function (col) {
+      var box = checkbox(col.label + (col.readOnly ? ' (read-only)' : ''), col.selected || col.required);
+      if (col.required) box.input.disabled = true;
+      builtInBoxes.push({ key: col.key, input: box.input, required: col.required });
+      body.push(box.node);
+    });
+
+    body.push(el('p', { class: 'picker-group', text: 'Custom fields' }));
+    if (!data.customFields.length) {
+      body.push(el('div', { class: 'small muted', text: 'This list has no custom fields.' }));
+    }
+    data.customFields.forEach(function (field) {
+      var box = checkbox(field.name + ' (' + field.type + (field.readOnly ? ', read-only' : '') + ')', field.selected);
+      customBoxes.push({ id: field.id, input: box.input });
+      body.push(box.node);
+    });
+
+    var saveButton = el('button', {
+      class: 'primary block', text: 'Save columns',
+      onclick: function () {
+        saveButton.disabled = true;
+        call('updateSyncSettings', sync.id, {
+          builtInKeys: builtInBoxes.filter(function (b) { return b.input.checked || b.required; })
+                                   .map(function (b) { return b.key; }),
+          customFieldIds: customBoxes.filter(function (b) { return b.input.checked; })
+                                     .map(function (b) { return b.id; })
+        }).then(function () {
+          return call('runSyncNow', sync.id);
+        }).then(function () {
+          closePanel();
+          alertBox('ok', 'Columns updated.');
+          return refresh();
+        }).catch(function (err) {
+          saveButton.disabled = false;
+          alertBox('err', errorText(err));
+        });
+      }
+    });
+
+    openPanel('Columns', body, [saveButton]);
+  }).catch(function (err) {
+    openPanel('Columns', [el('div', { class: 'banner err', text: errorText(err) })], []);
+  });
+}
+
+// ---- time export -----------------------------------------------------------
+
+function openTimeExport() {
+  var settings = STATE.timeExport || {};
+  var rangeSelect = selectField(
+    ['last7', 'last30', 'thisMonth', 'lastMonth', 'thisYear'],
+    settings.range || 'last30',
+    function (v) {
+      return {
+        last7: 'Last 7 days', last30: 'Last 30 days', thisMonth: 'This month',
+        lastMonth: 'Last month', thisYear: 'This year'
+      }[v];
+    }
+  );
+  var scheduleSelect = selectField(['off', 'weekly', 'monthly'], settings.schedule || 'off', function (v) {
+    return { off: 'Manual only', weekly: 'Weekly (Mondays)', monthly: 'Monthly (1st)' }[v];
+  });
+  var sheetInput = el('input', { type: 'text', value: settings.sheetName || 'ClickUp Time' });
+  var onlyMe = checkbox('Only my own entries', settings.onlyMe);
+
+  var body = [
+    el('div', { class: 'banner info', text: 'Exporting other people’s time entries needs workspace-admin rights in ClickUp.' }),
+    el('label', { class: 'field' }, [el('span', { text: 'Range' }), rangeSelect]),
+    el('label', { class: 'field' }, [el('span', { text: 'Sheet tab' }), sheetInput]),
+    el('label', { class: 'field' }, [el('span', { text: 'Automatic export' }), scheduleSelect]),
+    onlyMe.node,
+    settings.lastRunMessage ? el('div', { class: 'small muted', text: 'Last run: ' + settings.lastRunMessage }) : null
+  ];
+
+  var runButton = el('button', {
+    class: 'primary block', text: 'Export now',
+    onclick: function () {
+      runButton.disabled = true;
+      runButton.textContent = 'Exporting…';
+      call('saveTimeExportSettings', {
+        range: rangeSelect.value,
+        sheetName: sheetInput.value.trim() || 'ClickUp Time',
+        schedule: scheduleSelect.value,
+        onlyMe: onlyMe.input.checked
+      }).then(function () {
+        return call('runTimeExportNow', {
+          range: rangeSelect.value,
+          sheetName: sheetInput.value.trim() || 'ClickUp Time',
+          onlyMe: onlyMe.input.checked
+        });
+      }).then(function (result) {
+        closePanel();
+        alertBox('ok', result.message);
+        return call('activateSheet', result.sheetName).then(refresh);
+      }).catch(function (err) {
+        runButton.disabled = false;
+        runButton.textContent = 'Export now';
+        alertBox('err', errorText(err));
+      });
+    }
+  });
+
+  var saveOnly = el('button', {
+    class: 'block', text: 'Save schedule only', style: 'margin-top:8px',
+    onclick: function () {
+      call('saveTimeExportSettings', {
+        range: rangeSelect.value,
+        sheetName: sheetInput.value.trim() || 'ClickUp Time',
+        schedule: scheduleSelect.value,
+        onlyMe: onlyMe.input.checked
+      }).then(function () {
+        closePanel();
+        alertBox('ok', 'Time export settings saved.');
+        return refresh();
+      }).catch(function (err) { alertBox('err', errorText(err)); });
+    }
+  });
+
+  openPanel('Export time tracked', body, [runButton, saveOnly]);
+}
+
+// ---- wiring ----------------------------------------------------------------
+
+document.addEventListener('DOMContentLoaded', function () {
+  $('btn-refresh').addEventListener('click', refresh);
+  $('panel-back').addEventListener('click', closePanel);
+  $('btn-new-list').addEventListener('click', function () { startNewSync('list'); });
+  $('btn-new-view').addEventListener('click', function () { startNewSync('view'); });
+  $('btn-time-export').addEventListener('click', openTimeExport);
+  $('btn-repair').addEventListener('click', function () {
+    call('repairTriggers').then(function (health) {
+      renderHealth(health);
+      alertBox('ok', 'Triggers reinstalled.');
+    }).catch(function (err) { alertBox('err', errorText(err)); });
+  });
+
+  $('btn-connect').addEventListener('click', function () {
+    var button = $('btn-connect');
+    button.disabled = true;
+    button.textContent = 'Connecting…';
+    call('connectClickUp', $('token').value).then(function () {
+      $('token').value = '';
+      return refresh();
+    }).catch(function (err) {
+      alertBox('err', errorText(err));
+    }).then(function () {
+      button.disabled = false;
+      button.textContent = 'Connect ClickUp';
+    });
+  });
+
+  $('link-disconnect').addEventListener('click', function (e) {
+    e.preventDefault();
+    if (!confirm('Disconnect ClickUp? Live-sync webhooks are removed too.')) return;
+    call('disconnectClickUp').then(refresh).catch(function (err) { alertBox('err', errorText(err)); });
+  });
+
+  refresh();
+});
+</script>
