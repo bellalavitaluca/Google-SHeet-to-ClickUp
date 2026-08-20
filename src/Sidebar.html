@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <?!= include('Stylesheet'); ?>
+</head>
+<body>
+
+  <div class="topbar">
+    <div class="mark"></div>
+    <h1>Your ClickUp syncs</h1>
+    <button class="ghost" id="btn-refresh" title="Refresh">&#x21bb;</button>
+  </div>
+
+  <div id="alert-slot"></div>
+
+  <!-- Not connected ------------------------------------------------------- -->
+  <div id="screen-connect" class="section hidden">
+    <div class="banner info">
+      Connect ClickUp with a personal API token. In ClickUp: avatar &rarr;
+      <b>Settings</b> &rarr; <b>Apps</b> &rarr; <b>API Token</b> &rarr; Generate.
+    </div>
+    <label class="field">
+      <span>ClickUp API token</span>
+      <input type="password" id="token" placeholder="pk_12345_ABCDEF…" autocomplete="off">
+    </label>
+    <button class="primary block" id="btn-connect">Connect ClickUp</button>
+  </div>
+
+  <!-- Workspace picker ---------------------------------------------------- -->
+  <div id="screen-team" class="section hidden">
+    <p class="section-title">Choose a workspace</p>
+    <div id="team-list"></div>
+  </div>
+
+  <!-- Main ---------------------------------------------------------------- -->
+  <div id="screen-main" class="hidden">
+
+    <div class="section">
+      <div class="btn-row">
+        <button class="primary" id="btn-new-list">+ List sync</button>
+        <button class="primary" id="btn-new-view">+ View sync</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <p class="section-title">Syncs in this file</p>
+      <div id="sync-list"></div>
+    </div>
+
+    <div class="section hidden" id="other-files-section">
+      <p class="section-title">Syncs in other files</p>
+      <div id="other-files"></div>
+    </div>
+
+    <div class="section">
+      <p class="section-title">Export tools</p>
+      <div class="status-row">
+        <div class="icon">&#x23F1;</div>
+        <div class="body">
+          <div class="name">Export time tracked</div>
+          <div class="small muted">Export time entries manually or on a weekly/monthly schedule.</div>
+          <div class="small muted" id="time-export-status"></div>
+        </div>
+      </div>
+      <button class="block" id="btn-time-export">Open time export</button>
+    </div>
+
+    <div class="section">
+      <p class="section-title">Features</p>
+      <div class="status-row">
+        <div class="icon">&#x1F551;</div>
+        <div class="body">
+          <div class="row-between">
+            <span class="name">Scheduled sync</span>
+            <span id="health-scheduled"></span>
+          </div>
+          <div class="small muted">Refresh on a fixed cadence without opening the file.</div>
+        </div>
+      </div>
+      <div class="status-row">
+        <div class="icon">&#x21C4;</div>
+        <div class="body">
+          <div class="row-between">
+            <span class="name">Two-way sync</span>
+            <span id="health-twoway"></span>
+          </div>
+          <div class="small muted">Edit tasks in Google Sheets and sync changes back to ClickUp.</div>
+        </div>
+      </div>
+      <div class="status-row">
+        <div class="icon">&#x26A1;</div>
+        <div class="body">
+          <div class="row-between">
+            <span class="name">Live sync</span>
+            <span id="health-live"></span>
+          </div>
+          <div class="small muted">ClickUp changes reach your sheet within a minute, via webhook.</div>
+          <div class="small muted hidden" id="live-hint"></div>
+        </div>
+      </div>
+      <button class="block hidden" id="btn-repair">Fix what's missing</button>
+    </div>
+
+    <div class="footer">
+      <div>Version <span id="version"></span> &middot; Made by <span id="vendor"></span></div>
+      <div>Connected as <span id="account"></span> &middot; <a href="#" id="link-disconnect">disconnect</a></div>
+    </div>
+  </div>
+
+  <!-- Loading ------------------------------------------------------------- -->
+  <div id="screen-loading" class="section">
+    <div class="row"><span class="spinner"></span> <span class="muted">Loading…</span></div>
+  </div>
+
+  <!-- Overlay panel ------------------------------------------------------- -->
+  <div class="overlay" id="overlay">
+    <div class="panel">
+      <div class="panel-head">
+        <button class="ghost" id="panel-back">&#8592;</button>
+        <h2 id="panel-title"></h2>
+      </div>
+      <div class="panel-body" id="panel-body"></div>
+      <div class="panel-foot" id="panel-foot"></div>
+    </div>
+  </div>
+
+  <?!= include('JavaScript'); ?>
+</body>
+</html>
