@@ -1,101 +1,130 @@
 # Sheets ↔ ClickUp Sync
 
-A Google Sheets add-on that keeps a ClickUp list (or a saved ClickUp view) in
-sync with a tab of your spreadsheet — in both directions. Built as a Google
-Apps Script project, so it runs inside your Google Workspace account with no
-server, no hosting bill, and no third party holding your ClickUp token.
+A real Google Workspace add-on — TypeScript on Cloud Run, no Apps Script —
+that keeps a ClickUp list or saved view in two-way sync with a tab of a Google
+Sheet.
 
-It is a working equivalent of the commercial "ClickUp to Sheets" add-on:
-list syncs, view syncs, scheduled syncs, two-way editing, live sync via
-webhook, and a time-tracking export.
+It does what the commercial "ClickUp to Sheets" add-on does, but it is your
+code: versioned, tested, deployed from CI, and running in your own project with
+your own database.
+
+```
+Google Sheets  ──add-on card actions──▶  Cloud Run (this service)  ──▶  ClickUp API
+      ▲                                          │   ▲
+      └──────────Sheets API writes───────────────┘   └──webhooks (HMAC verified)
+                                          Postgres: syncs, row snapshots, events
+```
 
 ## What it does
 
 | Feature | Behaviour |
 | --- | --- |
-| **List sync** | A ClickUp list becomes a sheet tab. One row per task, one column per field. |
-| **View sync** | Same, but sourced from a saved ClickUp view, so its filters and sort decide what lands in the sheet. |
-| **Two-way sync** | Edit a cell, and the change is pushed back to ClickUp about a minute later. |
-| **Scheduled sync** | Hourly, every 3/6 hours, or daily — runs whether or not the file is open. |
-| **Live sync** | A ClickUp webhook posts task events to the script's web app; the sheet catches up within a minute. |
-| **Custom fields** | Every writable ClickUp field type: text, number, currency, date, checkbox, dropdown, labels, users, task relations, rating. |
-| **Conflict handling** | Per field, not per row. When both sides changed, your chosen policy decides and the cell is highlighted. |
-| **New rows → new tasks** | Type a row with no Task ID and it is created in ClickUp on the next sync. |
-| **Time export** | Time entries for a date range into their own tab, on demand or weekly/monthly. |
+| **List sync** | A ClickUp list becomes a sheet tab: one row per task, one column per field. |
+| **View sync** | Same, from a saved ClickUp view, so its filters decide what lands in the sheet. |
+| **Two-way sync** | Edit a cell and the change is pushed back to ClickUp. |
+| **Scheduled sync** | Every 15 min, hourly, 3h, 6h, or daily — runs whether or not the file is open. |
+| **Live sync** | ClickUp webhooks, signature-verified, applied within seconds. |
+| **Custom fields** | Every writable ClickUp type: text, number, currency, date, checkbox, dropdown, labels, users, task relations, rating. |
+| **Conflict handling** | Per field, not per row. Contested cells are highlighted amber with a note. |
+| **New rows → new tasks** | A row with no Task ID becomes a ClickUp task on the next sync. |
+| **Time export** | Time entries for a date range into their own tab. |
 
-## How the two-way sync works
+## How two-way sync decides
 
-Each row carries a hidden snapshot of its values as of the last time the sheet
-and ClickUp agreed. On every sync the engine compares three versions of each
-field — the snapshot, the cell now, and ClickUp now — and can therefore tell
-*who* changed *what*:
+Postgres keeps a snapshot of each row as of the last time the sheet and ClickUp
+agreed. Comparing three versions of every field attributes each change to a
+side, so only genuinely contested fields reach the conflict policy:
 
 | Snapshot | Sheet | ClickUp | Result |
 | --- | --- | --- | --- |
 | `Open` | `Done` | `Open` | pushed to ClickUp |
 | `Open` | `Open` | `Done` | pulled into the sheet |
 | `Open` | `Done` | `Done` | nothing to do |
-| `Open` | `Done` | `Blocked` | conflict — policy decides, cell highlighted amber |
+| `Open` | `Done` | `Blocked` | conflict — policy decides, cell highlighted |
 
-The policies are **ClickUp wins** (default), **Sheet wins**, and **Most recent
-wins**. Read-only fields (formulas, rollups, tracked time, task URL) are always
-restored from ClickUp if someone types over them.
+Policies: **ClickUp wins** (default), **Sheet wins**, **Most recent wins**.
+Read-only fields (formulas, rollups, tracked time, task URL) are restored from
+ClickUp if someone types over them.
 
-## Setup
+The snapshot lives in the database rather than a hidden column, so the sheet
+stays clean and deleting a column cannot corrupt the sync state.
 
-See [docs/SETUP.md](docs/SETUP.md) for the full walkthrough. In short:
+## What changed by dropping Apps Script
 
-```bash
-npm install
-npx clasp login
-npx clasp create --type sheets --title "Sheets ClickUp Sync" --rootDir src
-npm run push
-```
+Worth being precise about, because it is not all upside.
 
-Then open the spreadsheet → **Extensions → Apps Script → Deploy** for live
-sync, and **ClickUp Sync → Open sidebar** in the sheet to connect your token.
+**Better**
+
+- **Real webhook verification.** ClickUp signs each delivery with an HMAC in
+  `X-Signature`. Apps Script never sees request headers, so it cannot check it.
+  Here every delivery is verified before it is trusted.
+- **No execution limit.** Apps Script stops at ~6 minutes; a large list took
+  several passes to settle. A Cloud Run request finishes the job.
+- **Testable.** 139 tests, including the whole conflict matrix, every custom
+  field type, and the server's auth guards. The Apps Script build could only
+  really be tested by running it against a live spreadsheet.
+- **Correct time zones.** Sheets serial dates are wall-clock in the
+  spreadsheet's zone. Apps Script hid the conversion; here it is explicit,
+  daylight-saving aware, and covered by tests.
+- **One deployment serves every file and user**, with a real database, run
+  history, and structured logs.
+
+**Worse**
+
+- **No `onEdit`.** This is the real cost. Apps Script gets told the moment
+  someone types in a cell. The Sheets API has no change feed, so a hand edit is
+  noticed by polling Drive's `modifiedTime` — one cheap metadata call per sync
+  per tick, and a full sync only when it actually moved. Sheet → ClickUp is
+  therefore as fast as the poll interval (2 minutes by default), where Apps
+  Script managed about one minute.
+- **Cards, not HTML.** A Workspace add-on served over HTTP renders Google's
+  Card JSON. The layout carries over; pixel-level styling does not.
+- **It needs infrastructure**: a Cloud Run service, a Postgres database, three
+  Cloud Scheduler jobs, and a GCP project. Roughly $0–15/month at this size.
+- **Background syncs need a second consent.** Card actions borrow the
+  short-lived token Google attaches to each request; scheduled and webhook runs
+  have no request to borrow from, so the user grants offline access once. Until
+  they do, the add-on shows "Action needed" against those features.
 
 ## Layout
 
 ```
 src/
-  Code.js            Menu, sidebar, and the API the sidebar calls
-  Config.js          Constants: endpoints, limits, property keys
-  Auth.js            ClickUp token storage and workspace selection
-  ClickUpClient.js   HTTP client: rate limiting, retries, endpoints
-  Schema.js          Which columns a sync has, built-in and custom
-  FieldCodec.js      ClickUp JSON ↔ cell values, per field type   (pure)
-  RowState.js        Snapshots, three-way diff, conflict policy    (pure)
-  SheetIO.js         All range reads and writes, formatting, flags
-  SyncConfig.js      Per-file sync definitions + cross-file index
-  SyncEngine.js      The sync pass itself
-  Triggers.js        Scheduled, edit and resume triggers
-  LiveSync.js        ClickUp webhooks and the web app endpoint
-  TimeExport.js      Time-entry export
-  Sidebar.html       Sidebar markup  (+ Stylesheet.html, JavaScript.html)
-tests/               Node tests for the pure logic
+  index.ts            Cloud Run entrypoint
+  server.ts           Routes: add-on, webhooks, OAuth callback, jobs
+  config.ts           Environment, validated at boot
+  addon/              Card JSON: widgets, cards, event parsing, action dispatch
+  auth/               Add-on request verification, offline grant, sessions
+  clickup/            Typed API client: rate limiting, retries, paging
+  sheets/             Sheets + Drive access, grid parsing, formatting
+  sync/               schema · fieldCodec · rowState · reconcile · push · engine
+  jobs/               Scheduled, live-drain and edit-poll runners
+  store/              Postgres pool, migrations, repositories
+legacy/apps-script/   The earlier Apps Script build, kept as a reference
 ```
 
-`FieldCodec` and `RowState` hold the rules that are easy to get subtly wrong,
-so they are free of Apps Script services and covered by tests:
+The sync's decision-making (`reconcile`) is a pure function: given what the
+sheet holds, what ClickUp holds, and what they last agreed on, it returns the
+final grid, the pushes, the creations, and the conflicts. All the IO lives in
+`engine.ts` around it.
+
+## Running it
 
 ```bash
+npm install
+cp .env.example .env      # fill it in
+npm run migrate
+npm run dev
 npm test
 ```
 
-## Limits worth knowing
+Deployment — Cloud Run, the add-on manifest, Cloud Scheduler, and the two OAuth
+setups — is in **[docs/DEPLOY.md](docs/DEPLOY.md)**.
 
-- **Live sync is near-instant, not instant.** Apps Script cannot run arbitrary
-  code from a web app request against a specific spreadsheet, so the webhook
-  enqueues and a one-minute trigger applies the change.
-- **Apps Script cannot read request headers**, so ClickUp's `X-Signature` HMAC
-  is unavailable. A high-entropy secret in the webhook URL takes its place, and
-  every event is re-read from the ClickUp API before it is trusted.
-- **Execution time.** A run stops at 4.5 minutes, saves its place, and resumes
-  from a one-off trigger. Very large lists take a couple of passes to settle.
-- **Latest Comment costs one API call per task**, so it is off by default and
-  capped at 250 tasks per run when switched on.
-- **Rate limit.** The client self-throttles to 90 requests/minute, under
-  ClickUp's 100/minute per token.
-- **Exporting other people's time entries** requires workspace-admin rights in
-  ClickUp; without them the export covers only the connected user.
+## Status
+
+The sync core, API clients, card rendering, and route guards are covered by
+tests and run clean. The service has **not yet been deployed against a live
+Google Workspace add-on deployment or a real ClickUp workspace** — the first
+deploy is where the response-envelope shape and the ClickUp webhook secret
+field want checking against live behaviour. `docs/DEPLOY.md` flags both.

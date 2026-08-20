@@ -1,0 +1,31 @@
+{
+  "_comment": [
+    "Google Workspace add-on deployment manifest, applied with the",
+    "Workspace Add-ons API. Replace PUBLIC_URL with the deployed service URL.",
+    "",
+    "  gcloud workspace-add-ons deployments create clickup-sync \\",
+    "    --deployment-file=deploy/addon-deployment.json",
+    "",
+    "Then install it for yourself while testing:",
+    "  gcloud workspace-add-ons deployments install clickup-sync"
+  ],
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+    "https://www.googleapis.com/auth/userinfo.email"
+  ],
+  "addOns": {
+    "common": {
+      "name": "ClickUp Sync",
+      "logoUrl": "https://www.gstatic.com/images/icons/material/system/2x/sync_black_24dp.png",
+      "homepageTrigger": {
+        "runFunction": "PUBLIC_URL/addon/homepage"
+      }
+    },
+    "sheets": {
+      "homepageTrigger": {
+        "runFunction": "PUBLIC_URL/addon/homepage"
+      }
+    }
+  }
+}

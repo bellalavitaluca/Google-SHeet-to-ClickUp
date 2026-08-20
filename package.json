@@ -1,17 +1,33 @@
 {
   "name": "sheets-clickup-sync",
-  "version": "1.0.0",
-  "description": "Two-way sync between Google Sheets and ClickUp, packaged as a Google Workspace add-on (Apps Script).",
+  "version": "0.1.0",
+  "description": "Google Workspace add-on that keeps ClickUp lists and views in two-way sync with Google Sheets. TypeScript service on Cloud Run — no Apps Script.",
   "private": true,
-  "type": "commonjs",
+  "type": "module",
+  "engines": { "node": ">=22" },
   "scripts": {
-    "test": "node --test tests/*.test.js",
-    "push": "clasp push",
-    "open": "clasp open",
-    "logs": "clasp logs --watch"
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "migrate": "tsx src/store/migrate.ts",
+    "lint": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@googleapis/drive": "^8.14.0",
+    "@googleapis/sheets": "^9.3.1",
+    "fastify": "^5.2.1",
+    "google-auth-library": "^9.15.1",
+    "pg": "^8.13.1",
+    "zod": "^3.24.1"
   },
   "devDependencies": {
-    "@google/clasp": "^2.4.2"
-  },
-  "license": "UNLICENSED"
+    "@types/node": "^22.10.5",
+    "@types/pg": "^8.11.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
 }
